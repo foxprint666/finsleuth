@@ -62,11 +62,65 @@ def _safe_date(val: str | None) -> date | None:
         return None
 
 
+def _cross_process_gdelt_wait(effective_interval: float) -> None:
+    """Serialize api.gdeltproject.org calls across separate OS processes via a lock + timestamp file."""
+    try:
+        _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        lock_path = _CACHE_DIR / "gdelt.lock"
+        ts_path = _CACHE_DIR / "gdelt.last"
+        with open(lock_path, "a+") as lf:
+            if os.name == "nt":
+                import msvcrt
+
+                while True:
+                    try:
+                        lf.seek(0)
+                        msvcrt.locking(lf.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.2)
+            else:
+                import fcntl
+
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                last_ts = 0.0
+                if ts_path.exists():
+                    try:
+                        last_ts = float(ts_path.read_text(encoding="utf-8").strip() or 0.0)
+                    except (OSError, ValueError):
+                        last_ts = 0.0
+                now_wall = time.time()
+                wait_for = effective_interval - (now_wall - last_ts)
+                if wait_for > 0:
+                    time.sleep(wait_for)
+                ts_path.write_text(f"{time.time():.6f}", encoding="utf-8")
+            finally:
+                if os.name == "nt":
+                    import msvcrt
+
+                    try:
+                        lf.seek(0)
+                        msvcrt.locking(lf.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                else:
+                    import fcntl
+
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
 def _rate_limit(url: str, min_interval: float = 0.15) -> None:
-    """Enforce a minimum interval between requests to the same host."""
+    """Enforce a minimum interval between requests to the same host (cross-process for GDELT)."""
     host = url.split("/")[2] if "://" in url else url
     effective_interval = max(min_interval, _HOST_MIN_INTERVAL.get(host, 0.0))
     if effective_interval <= 0:
+        return
+    if host == "api.gdeltproject.org":
+        _cross_process_gdelt_wait(effective_interval)
+        _HOST_LAST_CALL[host] = time.monotonic()
         return
     now = time.monotonic()
     last = _HOST_LAST_CALL.get(host)

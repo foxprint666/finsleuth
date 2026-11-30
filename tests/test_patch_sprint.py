@@ -50,6 +50,10 @@ def test_resolve_case_profile_all_profiles() -> None:
     assert aid_cfg.auto_trace_crypto is False
     assert "iati" in aid_cfg.sources
 
+    wfp_cfg = resolve_case_profile("World Food Programme")
+    assert wfp_cfg.profile == "aid"
+    assert "iati" in wfp_cfg.sources
+
     india_cfg = resolve_case_profile("Acme Trading Pvt Ltd Mumbai")
     assert india_cfg.profile == "india"
     assert india_cfg.gdelt_timespan == "5y"
