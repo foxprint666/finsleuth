@@ -21,6 +21,7 @@ from fin_investigator.analytics.pattern_c_ledger import analyze_stage_aware_ledg
 from fin_investigator.analytics.pipeline import run_full_analysis
 from fin_investigator.analytics.procurement_ap import detect_procurement_risks
 from fin_investigator.analytics.sanctions_media import screen_entities_against_watchlist
+from fin_investigator.analytics.shapley import compute_entity_shapley_attribution
 from fin_investigator.config import DEFAULT_DB_PATH
 from fin_investigator.connectors.osint_live import fetch_opensanctions_match, run_osint_enrichment
 from fin_investigator.connectors.universal_ingest import ingest_ftm_ijson, ingest_mapped_dataframe
@@ -1135,6 +1136,287 @@ def _render_sod_audit_panel(
     _render_domain_alerts(alerts_df, ["S"], "Domain S (3-Way SoD & Audit Trail)")
 
 
+def _render_cmthf_panel(store: ForensicStore, entities_df: pd.DataFrame, alerts_df: pd.DataFrame) -> None:
+    """Render CM-THF Forensics: Bipartite Hypergraph, Contradictions, Hawkes Timeline, and Shapley Attribution."""
+    hyperedges_df = store.get_df("hyperedges")
+    claims_df = store.get_df("cross_modal_claims")
+    contras_df = store.get_df("contradiction_findings")
+    market_df = store.get_df("market_series")
+    media_df = store.get_df("media_mentions")
+
+    entity_lookup = build_entity_lookup(entities_df) if not entities_df.empty else {}
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Hyperedges", len(hyperedges_df))
+    c2.metric("Cross-Modal Claims", len(claims_df))
+    c3.metric("Contradiction Findings", len(contras_df))
+    c4.metric("Market Series Points", len(market_df))
+
+    # 1. Interactive Plotly Bipartite Hypergraph
+    st.subheader("1. Bipartite Hypergraph (Entities ↔ Hyperedge Motifs)")
+    if hyperedges_df.empty:
+        st.info("No higher-order hyperedges recorded yet. Run analysis or generate demo data.")
+    else:
+        default_motifs = [
+            "SHARED_SSL_TEMPLATE",
+            "CO_AUTHORED_DOC",
+            "SYNC_INCORPORATION_BURST",
+            "SHARED_AGENT_CLUSTER",
+        ]
+        present_motifs = sorted(set(hyperedges_df["motif_type"].dropna().astype(str)) | set(default_motifs))
+        motif_filter = st.multiselect(
+            "Filter Hyperedge Motifs",
+            present_motifs,
+            default=sorted(set(hyperedges_df["motif_type"].dropna().astype(str))),
+            key="cmthf_motif_filter",
+        )
+        filtered_he = (
+            hyperedges_df[hyperedges_df["motif_type"].astype(str).isin(motif_filter)]
+            if motif_filter
+            else hyperedges_df
+        )
+
+        bg = nx.Graph()
+        motif_colors = {
+            "SHARED_SSL_TEMPLATE": "#dc2626",
+            "CO_AUTHORED_DOC": "#d97706",
+            "SYNC_INCORPORATION_BURST": "#7c3aed",
+            "SHARED_AGENT_CLUSTER": "#059669",
+        }
+        he_meta: dict[str, dict] = {}
+        for _, row in filtered_he.iterrows():
+            hid = str(row.get("hyperedge_id") or "")
+            motif = str(row.get("motif_type") or "HYPEREDGE")
+            attr_key = str(row.get("shared_attribute_key") or "")
+            p_val = float(row.get("null_p_value") if pd.notna(row.get("null_p_value")) else 1.0)
+            try:
+                members = json.loads(str(row.get("member_entity_ids_json") or "[]"))
+            except Exception:
+                members = []
+            if not isinstance(members, list) or not members:
+                continue
+            he_node = f"HE::{hid}"
+            bg.add_node(he_node, bipartite=1)
+            he_meta[he_node] = {
+                "label": f"{motif}\n({attr_key[:18]})",
+                "hover": f"Hyperedge {hid}<br>Motif: {motif}<br>Key: {attr_key}<br>Order k={len(members)}<br>p={p_val:.4f}",
+                "color": motif_colors.get(motif, "#ea580c"),
+            }
+            for m in members:
+                eid = str(m)
+                bg.add_node(eid, bipartite=0)
+                bg.add_edge(eid, he_node)
+
+        if bg.number_of_nodes() > 0:
+            pos = nx.spring_layout(bg, seed=42, k=0.8)
+            edge_x, edge_y = [], []
+            for u, v in bg.edges():
+                x0, y0 = pos[u]
+                x1, y1 = pos[v]
+                edge_x.extend([x0, x1, None])
+                edge_y.extend([y0, y1, None])
+
+            edge_trace = go.Scatter(
+                x=edge_x, y=edge_y, mode="lines", line=dict(width=1.2, color="#94a3b8"), hoverinfo="none"
+            )
+            ent_nodes = [n for n in bg.nodes() if not str(n).startswith("HE::")]
+            he_nodes = [n for n in bg.nodes() if str(n).startswith("HE::")]
+
+            ent_trace = go.Scatter(
+                x=[pos[n][0] for n in ent_nodes],
+                y=[pos[n][1] for n in ent_nodes],
+                mode="markers+text",
+                name="Entities",
+                text=[str(entity_lookup.get(n, {}).get("name", n))[:18] for n in ent_nodes],
+                textposition="top center",
+                hovertext=[f"{entity_lookup.get(n, {}).get('name', n)} ({n}) | deg={bg.degree(n)}" for n in ent_nodes],
+                hoverinfo="text",
+                marker=dict(size=14, color="#2563eb", symbol="circle"),
+            )
+            he_trace = go.Scatter(
+                x=[pos[n][0] for n in he_nodes],
+                y=[pos[n][1] for n in he_nodes],
+                mode="markers+text",
+                name="Hyperedge Motifs",
+                text=[he_meta[n]["label"] for n in he_nodes],
+                textposition="bottom center",
+                hovertext=[he_meta[n]["hover"] for n in he_nodes],
+                hoverinfo="text",
+                marker=dict(
+                    size=18,
+                    color=[he_meta[n]["color"] for n in he_nodes],
+                    symbol="diamond",
+                ),
+            )
+            fig_hg = go.Figure(data=[edge_trace, ent_trace, he_trace])
+            fig_hg.update_layout(
+                height=440,
+                showlegend=True,
+                margin=dict(l=10, r=10, t=20, b=10),
+                xaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
+                yaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
+            )
+            st.plotly_chart(fig_hg, use_container_width=True)
+        else:
+            st.info("No bipartite hypergraph edges match the selected motif filter.")
+
+    # 2. Side-by-Side Contradiction Cards
+    st.subheader("2. Side-by-Side Cross-Modal Contradiction Cards")
+    if contras_df.empty:
+        st.info("No cross-modal contradiction findings recorded yet.")
+    else:
+        claim_map: dict[str, dict] = {}
+        if not claims_df.empty:
+            for _, crow in claims_df.iterrows():
+                claim_map[str(crow["claim_id"])] = crow.to_dict()
+
+        for _, row in contras_df.head(20).iterrows():
+            eid = str(row.get("entity_id") or "")
+            ename = str(entity_lookup.get(eid, {}).get("name", eid))
+            ctype = str(row.get("contradiction_type") or "CONTRADICTION")
+            div_score = float(row.get("divergence_score") or 0.0)
+            p_val = float(row.get("p_value") if pd.notna(row.get("p_value")) else 1.0)
+            expl = str(row.get("explanation") or "")
+            ca = claim_map.get(str(row.get("claim_a_id") or ""), {})
+            cb = claim_map.get(str(row.get("claim_b_id") or ""), {})
+
+            with st.container(border=True):
+                st.markdown(
+                    f"**{ename}** — `{ctype}` | **Divergence:** `{div_score:.3f}` | **p-value:** `{p_val:.4f}`"
+                )
+                col_a, col_b = st.columns(2)
+                with col_a:
+                    st.caption(f"Claim A ({ca.get('modality', 'modality A')})")
+                    st.write(f"**Metric:** `{ca.get('claim_metric', '-')}` | **Value:** `{ca.get('claim_value', '-')}`")
+                    if ca.get("text_excerpt"):
+                        st.write(str(ca["text_excerpt"]))
+                with col_b:
+                    st.caption(f"Claim B ({cb.get('modality', 'modality B')})")
+                    st.write(f"**Metric:** `{cb.get('claim_metric', '-')}` | **Value:** `{cb.get('claim_value', '-')}`")
+                    if cb.get("text_excerpt"):
+                        st.write(str(cb["text_excerpt"]))
+                if expl:
+                    st.info(expl)
+
+    # 3. Hawkes Excitation Timeline (media_mentions vs market_series)
+    st.subheader("3. Hawkes Excitation Timeline (Media Mentions vs. Market Volume/Price)")
+    if market_df.empty and media_df.empty:
+        st.info("No market_series or media_mentions records loaded yet.")
+    else:
+        fig_hk = go.Figure()
+        if not market_df.empty:
+            mdf = market_df.copy()
+            mdf["ts"] = pd.to_datetime(mdf["timestamp"], errors="coerce", utc=True)
+            mdf = mdf.dropna(subset=["ts"]).sort_values("ts")
+            if not mdf.empty:
+                fig_hk.add_trace(
+                    go.Bar(
+                        x=mdf["ts"],
+                        y=mdf["volume"].fillna(0).astype(float),
+                        name="Market Volume",
+                        marker_color="rgba(37, 99, 235, 0.45)",
+                    )
+                )
+                fig_hk.add_trace(
+                    go.Scatter(
+                        x=mdf["ts"],
+                        y=mdf["price"].fillna(0).astype(float),
+                        name="Market Price",
+                        mode="lines+markers",
+                        yaxis="y2",
+                        line=dict(color="#059669", width=2),
+                    )
+                )
+        if not media_df.empty:
+            med = media_df.copy()
+            ts_col = "seendate" if "seendate" in med.columns and med["seendate"].notna().any() else "recorded_at"
+            med["ts"] = pd.to_datetime(med[ts_col], errors="coerce", utc=True)
+            med = med.dropna(subset=["ts"]).sort_values("ts")
+            if not med.empty:
+                y_max = float(market_df["volume"].fillna(0).max()) if not market_df.empty else 1.0
+                y_marker = max(1.0, y_max * 0.9)
+                fig_hk.add_trace(
+                    go.Scatter(
+                        x=med["ts"],
+                        y=[y_marker] * len(med),
+                        mode="markers",
+                        name="Media Mention Events",
+                        marker=dict(color="#dc2626", size=9, symbol="triangle-down"),
+                        text=med.get("title", pd.Series([""] * len(med))).astype(str),
+                        hoverinfo="x+text",
+                    )
+                )
+        fig_hk.update_layout(
+            height=380,
+            xaxis_title="Timestamp (UTC)",
+            yaxis_title="Volume / Event Marker",
+            yaxis2=dict(title="Price", overlaying="y", side="right"),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        )
+        st.plotly_chart(fig_hk, use_container_width=True)
+
+    # 4. Shapley Attribution Waterfall / Bar Chart per Selected Entity
+    st.subheader("4. Shapley Risk Score Attribution per Entity")
+    cand_ids: set[str] = set()
+    if not hyperedges_df.empty:
+        for val in hyperedges_df["member_entity_ids_json"]:
+            try:
+                cand_ids.update(str(x) for x in json.loads(str(val or "[]")))
+            except Exception:
+                pass
+    if not contras_df.empty:
+        cand_ids.update(str(x) for x in contras_df["entity_id"].dropna())
+
+    if not cand_ids:
+        st.info("No entities with hyperedge motifs or cross-modal contradictions available for Shapley attribution.")
+    else:
+        sorted_cands = sorted(cand_ids, key=lambda eid: str(entity_lookup.get(eid, {}).get("name", eid)))
+        sel_eid = st.selectbox(
+            "Select Entity for Shapley Attribution",
+            sorted_cands,
+            format_func=lambda eid: f"{entity_lookup.get(eid, {}).get('name', eid)} ({eid})",
+            key="cmthf_shapley_entity",
+        )
+        sdf = compute_entity_shapley_attribution(
+            entity_id=sel_eid,
+            hyperedges_df=hyperedges_df,
+            contradictions_df=contras_df,
+            alerts_df=alerts_df,
+        )
+        if sdf.empty:
+            st.info("No Shapley factors found for the selected entity.")
+        else:
+            baseline = float(sdf["baseline"].iloc[0])
+            total_score = float(sdf["total_score"].iloc[0])
+            method = str(sdf["method"].iloc[0])
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Baseline Risk", f"{baseline:.3f}")
+            m2.metric("Total Risk Score", f"{total_score:.3f}")
+            m3.metric("Attribution Method", method)
+
+            wf_x = ["Baseline"] + sdf["label"].tolist() + ["Total Risk"]
+            wf_y = [baseline] + sdf["shapley_value"].tolist() + [total_score]
+            wf_measure = ["absolute"] + ["relative"] * len(sdf) + ["total"]
+
+            fig_wf = go.Figure(
+                go.Waterfall(
+                    orientation="v",
+                    measure=wf_measure,
+                    x=wf_x,
+                    y=wf_y,
+                    text=[f"{v:+.3f}" if m == "relative" else f"{v:.3f}" for v, m in zip(wf_y, wf_measure)],
+                    textposition="outside",
+                    increasing={"marker": {"color": "#dc2626"}},
+                    totals={"marker": {"color": "#1e293b"}},
+                )
+            )
+            fig_wf.update_layout(height=380, yaxis_title="Risk Score Contribution", showlegend=False)
+            st.plotly_chart(fig_wf, use_container_width=True)
+            st.dataframe(sdf, use_container_width=True)
+
+    _render_domain_alerts(alerts_df, ["T_HYPER", "T_CONTRA", "T_HAWKES"], "CM-THF Cross-Modal & Hypergraph Indicators")
+
+
 def main() -> None:
     default_db = _parse_db_arg()
     cases_dir = Path("cases")
@@ -1216,7 +1498,7 @@ def main() -> None:
             )
             selected_srcs = st.multiselect(
                 "OSINT Connectors",
-                ["gleif", "usaspending", "sec", "gdelt", "iati", "crypto"],
+                ["gleif", "usaspending", "sec", "gdelt", "iati", "crypto", "crtsh", "market"],
                 default=["gleif", "usaspending", "sec", "gdelt"],
                 format_func=lambda x: {
                     "gleif": "GLEIF LEI & Parent Tree",
@@ -1225,6 +1507,8 @@ def main() -> None:
                     "gdelt": "GDELT Adverse Media",
                     "iati": "IATI Development Aid & Grants",
                     "crypto": "Crypto Address / UTXO Trace (Blockstream)",
+                    "crtsh": "crt.sh Certificate Transparency (SSL)",
+                    "market": "Market Price & Volume Series",
                 }[x],
             )
             if st.button("Acquire OSINT & Run Detectors", disabled=not target_q.strip()):
@@ -1483,6 +1767,7 @@ def main() -> None:
                 "NGO Grants & Funding (Q)",
                 "Document Forensics (E/P)",
                 "3-Way SoD & Audit Trail (S)",
+                "CM-THF Forensics",
             ]
         )
 
@@ -1567,6 +1852,9 @@ def main() -> None:
 
         with lab_tabs[8]:
             _render_sod_audit_panel(store, ledger_df, alerts_df)
+
+        with lab_tabs[9]:
+            _render_cmthf_panel(store, entities_df, alerts_df)
 
     # TAB 5: ER QUEUE & CHAIN OF CUSTODY
     with tabs[4]:

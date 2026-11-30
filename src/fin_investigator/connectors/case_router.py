@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 _BTC_ADDR_RE = re.compile(r"\b(?:[13][a-km-zA-HJ-NP-Z1-9]{25,34}|(?:bc1|tb1)[a-z0-9]{25,62})\b")
 _ETH_ADDR_RE = re.compile(r"\b0x[a-fA-F0-9]{40}\b")
+_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]{1,63})+$")
 
 _CRYPTO_KEYWORDS = (
     "tornado",
@@ -181,17 +182,19 @@ def resolve_case_profile(
         gdelt_timespan = "5y"
         auto_trace = False
     elif resolved == "accounting":
-        sources = ["sec", "gleif", "opensanctions", "gdelt", "usaspending"]
+        sources = ["sec", "gleif", "opensanctions", "gdelt", "usaspending", "crtsh"]
         gdelt_timespan = "5y"
         auto_trace = False
     else:  # corporate
-        sources = ["gleif", "usaspending", "sec", "gdelt", "opensanctions"]
+        sources = ["gleif", "usaspending", "sec", "gdelt", "opensanctions", "crtsh"]
         gdelt_timespan = "2y"
         auto_trace = False
 
     if sources_override is not None:
         sources = list(sources_override)
         reason = f"{reason}; sources overridden"
+    elif _DOMAIN_RE.fullmatch(q_lower) and "crtsh" not in sources:
+        sources.append("crtsh")
 
     return CaseProfileConfig(
         profile=resolved,

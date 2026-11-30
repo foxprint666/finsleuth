@@ -12,6 +12,7 @@ import networkx as nx
 import pandas as pd
 from jinja2 import Template
 
+from fin_investigator.analytics.shapley import compute_entity_shapley_attribution
 from fin_investigator.store.db import ForensicStore
 from fin_investigator.utils_graph import build_entity_lookup
 
@@ -43,6 +44,10 @@ Generated: {{ generated_at }}
 {% if fin_summary -%}
 ### Financial Statements Summary (Domain I)
 - Persisted statements: {{ fin_summary.statement_count }} | Distinct entities: {{ fin_summary.entity_count }}
+{% endif %}
+{% if cmthf_summary -%}
+### CM-THF Cross-Modal & Hypergraph Summary
+- Hyperedges: {{ cmthf_summary.hyperedge_count }} | Contradiction Findings: {{ cmthf_summary.contradiction_count }} | Market Series Points: {{ cmthf_summary.market_series_count }}
 {% endif %}
 
 ## 2. Source Document Chain of Custody
@@ -128,6 +133,38 @@ Generated: {{ generated_at }}
 {% endif %}
 {% endif %}
 {% endif %}
+
+{% if cmthf_summary -%}
+## 7. CM-THF Cross-Modal Contradictions, Hypergraph Motifs & Shapley Attribution
+- **Hyperedges:** {{ cmthf_summary.hyperedge_count }} | **Contradiction Findings:** {{ cmthf_summary.contradiction_count }} | **Market Series Points:** {{ cmthf_summary.market_series_count }}
+
+{% if cmthf_summary.hyperedges -%}
+### 7.1 Higher-Order Hypergraph Motifs
+| Hyperedge ID | Motif Type | Order k | Shared Attribute Key | Null p-value | Member Entities |
+|---|---|---:|---|---:|---|
+{% for h in cmthf_summary.hyperedges -%}
+| `{{ h.hyperedge_id }}` | `{{ h.motif_type }}` | {{ h.order_k }} | `{{ h.shared_attribute_key }}` | {{ "%.4f"|format(h.null_p_value) }} | {{ h.members }} |
+{% endfor %}
+{% endif %}
+
+{% if cmthf_summary.contradictions -%}
+### 7.2 Cross-Modal Contradiction Findings
+| Finding ID | Entity | Contradiction Type | Divergence | p-value | Explanation |
+|---|---|---|---:|---:|---|
+{% for c in cmthf_summary.contradictions -%}
+| `{{ c.finding_id }}` | {{ c.entity_name }} | `{{ c.contradiction_type }}` | {{ "%.3f"|format(c.divergence_score) }} | {{ "%.4f"|format(c.p_value) }} | {{ c.explanation }} |
+{% endfor %}
+{% endif %}
+
+{% if cmthf_summary.shapley_top -%}
+### 7.3 Top Shapley Risk Score Attributions
+| Entity | Factor Type | Subtype | Label | Shapley Value | Share (%) | Total Risk | Method |
+|---|---|---|---|---:|---:|---:|---|
+{% for s in cmthf_summary.shapley_top -%}
+| {{ s.entity_name }} | {{ s.factor_type }} | `{{ s.factor_subtype }}` | {{ s.label }} | {{ "%.4f"|format(s.shapley_value) }} | {{ "%.1f"|format(s.share_pct) }}% | {{ "%.3f"|format(s.total_score) }} | {{ s.method }} |
+{% endfor %}
+{% endif %}
+{% endif %}
 """)
 
 _HTML_TEMPLATE = Template("""<!DOCTYPE html>
@@ -170,6 +207,9 @@ _HTML_TEMPLATE = Template("""<!DOCTYPE html>
 {% endif %}
 {% if fin_summary %}
 <p><strong>Financial Statements (Domain I):</strong> {{ fin_summary.statement_count }} statements across {{ fin_summary.entity_count }} entities.</p>
+{% endif %}
+{% if cmthf_summary %}
+<p><strong>CM-THF Cross-Modal &amp; Hypergraph:</strong> {{ cmthf_summary.hyperedge_count }} hyperedges, {{ cmthf_summary.contradiction_count }} contradiction findings, {{ cmthf_summary.market_series_count }} market series points.</p>
 {% endif %}
 
 <h2>2. Source Document Chain of Custody</h2>
@@ -248,6 +288,41 @@ _HTML_TEMPLATE = Template("""<!DOCTYPE html>
   {% endfor %}
 </table>
 {% endif %}
+{% endif %}
+{% endif %}
+
+{% if cmthf_summary %}
+<h2>7. CM-THF Cross-Modal Contradictions, Hypergraph Motifs &amp; Shapley Attribution</h2>
+<p>Hyperedges: <strong>{{ cmthf_summary.hyperedge_count }}</strong> | Contradiction Findings: <strong>{{ cmthf_summary.contradiction_count }}</strong> | Market Series Points: <strong>{{ cmthf_summary.market_series_count }}</strong></p>
+
+{% if cmthf_summary.hyperedges %}
+<h3>7.1 Higher-Order Hypergraph Motifs</h3>
+<table>
+  <tr><th>Hyperedge ID</th><th>Motif Type</th><th>Order k</th><th>Shared Attribute Key</th><th>Null p-value</th><th>Member Entities</th></tr>
+  {% for h in cmthf_summary.hyperedges %}
+  <tr><td><code>{{ h.hyperedge_id }}</code></td><td><code>{{ h.motif_type }}</code></td><td>{{ h.order_k }}</td><td><code>{{ h.shared_attribute_key }}</code></td><td>{{ "%.4f"|format(h.null_p_value) }}</td><td>{{ h.members }}</td></tr>
+  {% endfor %}
+</table>
+{% endif %}
+
+{% if cmthf_summary.contradictions %}
+<h3>7.2 Cross-Modal Contradiction Findings</h3>
+<table>
+  <tr><th>Finding ID</th><th>Entity</th><th>Contradiction Type</th><th>Divergence</th><th>p-value</th><th>Explanation</th></tr>
+  {% for c in cmthf_summary.contradictions %}
+  <tr><td><code>{{ c.finding_id }}</code></td><td>{{ c.entity_name }}</td><td><code>{{ c.contradiction_type }}</code></td><td>{{ "%.3f"|format(c.divergence_score) }}</td><td>{{ "%.4f"|format(c.p_value) }}</td><td>{{ c.explanation }}</td></tr>
+  {% endfor %}
+</table>
+{% endif %}
+
+{% if cmthf_summary.shapley_top %}
+<h3>7.3 Top Shapley Risk Score Attributions</h3>
+<table>
+  <tr><th>Entity</th><th>Factor Type</th><th>Subtype</th><th>Label</th><th>Shapley Value</th><th>Share (%)</th><th>Total Risk</th><th>Method</th></tr>
+  {% for s in cmthf_summary.shapley_top %}
+  <tr><td>{{ s.entity_name }}</td><td>{{ s.factor_type }}</td><td><code>{{ s.factor_subtype }}</code></td><td>{{ s.label }}</td><td>{{ "%.4f"|format(s.shapley_value) }}</td><td>{{ "%.1f"|format(s.share_pct) }}%</td><td>{{ "%.3f"|format(s.total_score) }}</td><td>{{ s.method }}</td></tr>
+  {% endfor %}
+</table>
 {% endif %}
 {% endif %}
 </body>
@@ -454,6 +529,85 @@ def _build_intermediary_shell_topology(
     return {"hub_nodes": hub_nodes[:25], "tree_edges": tree_edges}
 
 
+def _build_cmthf_summary(
+    hyperedges_df: pd.DataFrame,
+    contradictions_df: pd.DataFrame,
+    market_df: pd.DataFrame,
+    alerts_df: pd.DataFrame,
+    entity_lookup: dict[str, dict],
+) -> dict | None:
+    if hyperedges_df.empty and contradictions_df.empty and market_df.empty:
+        return None
+
+    candidate_entities: set[str] = set()
+    he_rows: list[dict] = []
+    for _, row in hyperedges_df.head(50).iterrows():
+        members = [str(m) for m in _parse_json_list(row.get("member_entity_ids_json"))]
+        candidate_entities.update(members)
+        member_names = ", ".join(str(entity_lookup.get(m, {}).get("name", m)) for m in members)
+        he_rows.append(
+            {
+                "hyperedge_id": str(row.get("hyperedge_id") or ""),
+                "motif_type": str(row.get("motif_type") or ""),
+                "order_k": int(row.get("order_k") or len(members)),
+                "shared_attribute_key": str(row.get("shared_attribute_key") or ""),
+                "null_p_value": float(row.get("null_p_value") if pd.notna(row.get("null_p_value")) else 1.0),
+                "members": member_names or "-",
+            }
+        )
+
+    contra_rows: list[dict] = []
+    for _, row in contradictions_df.head(50).iterrows():
+        eid = str(row.get("entity_id") or "")
+        if eid:
+            candidate_entities.add(eid)
+        contra_rows.append(
+            {
+                "finding_id": str(row.get("finding_id") or ""),
+                "entity_name": str(entity_lookup.get(eid, {}).get("name", eid)),
+                "contradiction_type": str(row.get("contradiction_type") or ""),
+                "divergence_score": float(row.get("divergence_score") or 0.0),
+                "p_value": float(row.get("p_value") if pd.notna(row.get("p_value")) else 1.0),
+                "explanation": str(row.get("explanation") or ""),
+            }
+        )
+
+    shapley_rows: list[dict] = []
+    for eid in sorted(candidate_entities):
+        sdf = compute_entity_shapley_attribution(
+            entity_id=eid,
+            hyperedges_df=hyperedges_df,
+            contradictions_df=contradictions_df,
+            alerts_df=alerts_df,
+        )
+        if sdf.empty:
+            continue
+        ename = str(entity_lookup.get(eid, {}).get("name", eid))
+        for _, srow in sdf.iterrows():
+            shapley_rows.append(
+                {
+                    "entity_name": ename,
+                    "factor_type": str(srow["factor_type"]),
+                    "factor_subtype": str(srow["factor_subtype"]),
+                    "label": str(srow["label"]),
+                    "shapley_value": float(srow["shapley_value"]),
+                    "share_pct": float(srow["share_pct"]),
+                    "total_score": float(srow["total_score"]),
+                    "method": str(srow["method"]),
+                }
+            )
+    shapley_rows.sort(key=lambda x: x["shapley_value"], reverse=True)
+
+    return {
+        "hyperedge_count": len(hyperedges_df),
+        "contradiction_count": len(contradictions_df),
+        "market_series_count": len(market_df),
+        "hyperedges": he_rows,
+        "contradictions": contra_rows,
+        "shapley_top": shapley_rows[:25],
+    }
+
+
 def export_evidence_pack(store: ForensicStore, out_dir: str | Path = "reports") -> dict[str, str]:
     """Export Markdown, HTML, and SHA-256 checksums for the current investigation."""
     out_path = Path(out_dir)
@@ -482,6 +636,10 @@ def export_evidence_pack(store: ForensicStore, out_dir: str | Path = "reports") 
         "crypto_transactions",
         "tax_invoices",
         "financial_statements",
+        "hyperedges",
+        "cross_modal_claims",
+        "contradiction_findings",
+        "market_series",
         "alerts",
     ]
     table_counts: dict[str, int] = {}
@@ -571,6 +729,13 @@ def export_evidence_pack(store: ForensicStore, out_dir: str | Path = "reports") 
         dfs["money_records"],
         entity_lookup,
     )
+    cmthf_summary = _build_cmthf_summary(
+        dfs["hyperedges"],
+        dfs["contradiction_findings"],
+        dfs["market_series"],
+        alerts_df,
+        entity_lookup,
+    )
 
     ctx = {
         "generated_at": generated_at,
@@ -586,6 +751,7 @@ def export_evidence_pack(store: ForensicStore, out_dir: str | Path = "reports") 
         "crypto_topology": crypto_topology,
         "tax_topology": tax_topology,
         "intermediary_topology": intermediary_topology,
+        "cmthf_summary": cmthf_summary,
     }
 
     md_text = _MD_TEMPLATE.render(**ctx)

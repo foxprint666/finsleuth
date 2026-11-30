@@ -338,6 +338,8 @@ def test_osint_live_iati_crypto_and_sec_xbrl_mocked(monkeypatch, tmp_path: Path)
             return sec_tickers, url, "c" * 64
         if "companyfacts/CIK" in url:
             return sec_facts, url, "d" * 64
+        if "submissions/CIK" in url:
+            return {"filings": {"recent": {}}}, url, "e" * 64
         raise AssertionError(f"Unexpected URL: {url}")
 
     monkeypatch.setattr(osint_live, "_request_json", fake_request_json)

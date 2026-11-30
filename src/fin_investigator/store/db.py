@@ -13,12 +13,16 @@ import pandas as pd
 from fin_investigator.models.schemas import (
     Alert,
     AuditEvent,
+    ContradictionFinding,
+    CrossModalClaim,
     CryptoTransaction,
     Entity,
     ExpenseClaim,
     FinancialStatement,
+    Hyperedge,
     Hypothesis,
     LedgerEntry,
+    MarketTickOrSeries,
     MediaMention,
     MoneyRecord,
     PayrollRecord,
@@ -316,6 +320,50 @@ class ForensicStore:
                 reason VARCHAR NOT NULL DEFAULT 'Sanctions/PEP/Adverse match',
                 source_id VARCHAR NOT NULL DEFAULT 'manual',
                 recorded_at VARCHAR NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS hyperedges (
+                hyperedge_id VARCHAR PRIMARY KEY,
+                motif_type VARCHAR NOT NULL,
+                member_entity_ids_json VARCHAR NOT NULL DEFAULT '[]',
+                shared_attribute_key VARCHAR NOT NULL,
+                window_start VARCHAR,
+                window_end VARCHAR,
+                order_k INTEGER NOT NULL,
+                null_p_value DOUBLE DEFAULT 1.0,
+                source_doc_id VARCHAR NOT NULL DEFAULT 'manual',
+                recorded_at VARCHAR NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS cross_modal_claims (
+                claim_id VARCHAR PRIMARY KEY,
+                entity_id VARCHAR NOT NULL,
+                modality VARCHAR NOT NULL,
+                claim_metric VARCHAR NOT NULL,
+                claim_value DOUBLE,
+                period_start VARCHAR,
+                period_end VARCHAR,
+                text_excerpt VARCHAR DEFAULT '',
+                source_doc_id VARCHAR NOT NULL DEFAULT 'manual',
+                recorded_at VARCHAR NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS contradiction_findings (
+                finding_id VARCHAR PRIMARY KEY,
+                entity_id VARCHAR NOT NULL,
+                claim_a_id VARCHAR NOT NULL,
+                claim_b_id VARCHAR NOT NULL,
+                contradiction_type VARCHAR NOT NULL,
+                divergence_score DOUBLE NOT NULL,
+                p_value DOUBLE DEFAULT 1.0,
+                explanation VARCHAR NOT NULL,
+                recorded_at VARCHAR NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS market_series (
+                series_id VARCHAR PRIMARY KEY,
+                entity_id VARCHAR NOT NULL,
+                ticker_or_symbol VARCHAR NOT NULL,
+                timestamp VARCHAR NOT NULL,
+                price DOUBLE NOT NULL,
+                volume DOUBLE DEFAULT 0.0,
+                source_doc_id VARCHAR NOT NULL DEFAULT 'manual'
             );
         """)
 
@@ -786,6 +834,94 @@ class ForensicStore:
             rows,
         )
 
+    def add_hyperedges(self, hyperedges: list[Hyperedge]) -> None:
+        if not hyperedges:
+            return
+        rows = [
+            (
+                h.hyperedge_id,
+                h.motif_type,
+                json.dumps(h.member_entity_ids),
+                h.shared_attribute_key,
+                _iso(h.window_start),
+                _iso(h.window_end),
+                h.order_k,
+                h.null_p_value,
+                h.source_doc_id,
+                h.recorded_at.isoformat(),
+            )
+            for h in hyperedges
+        ]
+        self.conn.executemany(
+            "INSERT OR REPLACE INTO hyperedges VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+
+    def add_cross_modal_claims(self, claims: list[CrossModalClaim]) -> None:
+        if not claims:
+            return
+        rows = [
+            (
+                c.claim_id,
+                c.entity_id,
+                c.modality,
+                c.claim_metric,
+                c.claim_value,
+                _iso(c.period_start),
+                _iso(c.period_end),
+                c.text_excerpt,
+                c.source_doc_id,
+                c.recorded_at.isoformat(),
+            )
+            for c in claims
+        ]
+        self.conn.executemany(
+            "INSERT OR REPLACE INTO cross_modal_claims VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+
+    def add_contradiction_findings(self, findings: list[ContradictionFinding]) -> None:
+        if not findings:
+            return
+        rows = [
+            (
+                f.finding_id,
+                f.entity_id,
+                f.claim_a_id,
+                f.claim_b_id,
+                f.contradiction_type,
+                f.divergence_score,
+                f.p_value,
+                f.explanation,
+                f.recorded_at.isoformat(),
+            )
+            for f in findings
+        ]
+        self.conn.executemany(
+            "INSERT OR REPLACE INTO contradiction_findings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+
+    def add_market_series(self, series: list[MarketTickOrSeries]) -> None:
+        if not series:
+            return
+        rows = [
+            (
+                s.series_id,
+                s.entity_id,
+                s.ticker_or_symbol,
+                s.timestamp.isoformat(),
+                s.price,
+                s.volume,
+                s.source_doc_id,
+            )
+            for s in series
+        ]
+        self.conn.executemany(
+            "INSERT OR REPLACE INTO market_series VALUES (?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+
     def get_df(self, table_name: str) -> pd.DataFrame:
         allowed = {
             "source_documents",
@@ -806,6 +942,10 @@ class ForensicStore:
             "audit_log",
             "media_mentions",
             "watchlist_hits",
+            "hyperedges",
+            "cross_modal_claims",
+            "contradiction_findings",
+            "market_series",
         }
         if table_name not in allowed:
             raise ValueError(f"Unknown table: {table_name}")
@@ -828,6 +968,10 @@ class ForensicStore:
             "financial_statements",
             "media_mentions",
             "watchlist_hits",
+            "hyperedges",
+            "cross_modal_claims",
+            "contradiction_findings",
+            "market_series",
             "entities",
             "source_documents",
         ):

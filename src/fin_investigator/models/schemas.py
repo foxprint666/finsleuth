@@ -377,3 +377,59 @@ class WatchlistHit(BaseModel):
     reason: str = "Sanctions/PEP/Adverse match"
     source_id: str = "manual"
     recorded_at: datetime = Field(default_factory=utc_now)
+
+
+class Hyperedge(BaseModel):
+    """CM-THF: Higher-order motif hyperedge connecting multiple entities via a shared attribute."""
+
+    hyperedge_id: str = Field(default_factory=lambda: f"he_{uuid4().hex[:12]}")
+    motif_type: str  # e.g. SHARED_SSL_TEMPLATE, CO_AUTHORED_DOC, SYNC_INCORPORATION_BURST, SHARED_AGENT_CLUSTER
+    member_entity_ids: list[str] = Field(default_factory=list)
+    shared_attribute_key: str
+    window_start: date | None = None
+    window_end: date | None = None
+    order_k: int
+    null_p_value: float = 1.0
+    source_doc_id: str = "manual"
+    recorded_at: datetime = Field(default_factory=utc_now)
+
+
+class CrossModalClaim(BaseModel):
+    """CM-THF: Normalized claim or proxy observation from a specific evidence modality."""
+
+    claim_id: str = Field(default_factory=lambda: f"cmc_{uuid4().hex[:12]}")
+    entity_id: str
+    modality: str  # e.g. FILING_CLAIM, SHIPPING_PROXY, WORKFORCE_PROXY, SSL_INFRA, DOC_METADATA
+    claim_metric: str
+    claim_value: float | None = None
+    period_start: date | None = None
+    period_end: date | None = None
+    text_excerpt: str = ""
+    source_doc_id: str = "manual"
+    recorded_at: datetime = Field(default_factory=utc_now)
+
+
+class ContradictionFinding(BaseModel):
+    """CM-THF: Detected cross-modal contradiction between two claims for an entity."""
+
+    finding_id: str = Field(default_factory=lambda: f"cf_{uuid4().hex[:12]}")
+    entity_id: str
+    claim_a_id: str
+    claim_b_id: str
+    contradiction_type: str
+    divergence_score: float
+    p_value: float = 1.0
+    explanation: str
+    recorded_at: datetime = Field(default_factory=utc_now)
+
+
+class MarketTickOrSeries(BaseModel):
+    """CM-THF: Market price/volume observation for an entity or ticker."""
+
+    series_id: str = Field(default_factory=lambda: f"mts_{uuid4().hex[:12]}")
+    entity_id: str
+    ticker_or_symbol: str
+    timestamp: datetime
+    price: float
+    volume: float = 0.0
+    source_doc_id: str = "manual"

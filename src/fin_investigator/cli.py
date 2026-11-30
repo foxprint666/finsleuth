@@ -28,7 +28,7 @@ def osint_search(
     query: str = typer.Argument(..., help="Entity, company, contractor name, or crypto address to investigate."),
     sources: str | None = typer.Option(
         None,
-        help="Comma-separated OSINT sources: gleif,usaspending,sec,gdelt,iati,crypto,opensanctions (omit to auto-route by profile)",
+        help="Comma-separated OSINT sources: gleif,usaspending,sec,gdelt,iati,crypto,opensanctions,crtsh,market (omit to auto-route by profile)",
     ),
     profile: str = typer.Option(
         "auto",
@@ -40,7 +40,7 @@ def osint_search(
         False, help="Automatically trace discovered BTC wallet addresses on-chain."
     ),
 ) -> None:
-    """Acquire live public OSINT records (GLEIF, USAspending, SEC EDGAR, GDELT, IATI, Crypto, OpenSanctions) for any target."""
+    """Acquire live public OSINT records (GLEIF, USAspending, SEC EDGAR, GDELT, IATI, Crypto, OpenSanctions, crt.sh, Market) for any target."""
     store = ForensicStore(db)
     try:
         src_list = [s.strip().lower() for s in sources.split(",") if s.strip()] if sources else None
@@ -80,6 +80,27 @@ def crypto_trace(
     try:
         summary = run_osint_enrichment(store, query=address, sources=["crypto"])
         console.print(f"[green]Crypto Trace Summary:[/green] {summary['sources']}")
+        if summary["errors"]:
+            console.print(f"[yellow]Connector warnings:[/yellow] {summary['errors']}")
+        if analyze_after:
+            res = run_full_analysis(store)
+            _print_store_summary(store)
+            _print_alerts(res["alerts"])
+    finally:
+        store.close()
+
+
+@app.command()
+def crtsh_scan(
+    domain_or_org: str = typer.Argument(..., help="Domain or organization name to scan via crt.sh Certificate Transparency logs."),
+    db: Path = typer.Option(DEFAULT_DB_PATH, help="DuckDB database path."),
+    analyze_after: bool = typer.Option(True, help="Run full forensic analysis after scanning."),
+) -> None:
+    """Scan Certificate Transparency (crt.sh) logs for shared SSL/TLS infrastructure."""
+    store = ForensicStore(db)
+    try:
+        summary = run_osint_enrichment(store, query=domain_or_org, sources=["crtsh"])
+        console.print(f"[green]crt.sh Scan Summary:[/green] {summary['sources']}")
         if summary["errors"]:
             console.print(f"[yellow]Connector warnings:[/yellow] {summary['errors']}")
         if analyze_after:
@@ -190,6 +211,10 @@ def _print_store_summary(store: ForensicStore) -> None:
         "crypto_transactions",
         "tax_invoices",
         "financial_statements",
+        "hyperedges",
+        "cross_modal_claims",
+        "contradiction_findings",
+        "market_series",
         "alerts",
     ]
     summary_table = Table(title="Forensic Store Summary")

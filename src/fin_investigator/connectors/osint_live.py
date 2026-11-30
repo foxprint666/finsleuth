@@ -19,11 +19,13 @@ import requests
 from fin_investigator.connectors.case_router import resolve_case_profile
 
 from fin_investigator.models.schemas import (
+    CrossModalClaim,
     CryptoTransaction,
     Entity,
     EntityType,
     EvidenceTier,
     FinancialStatement,
+    MarketTickOrSeries,
     MediaMention,
     MoneyRecord,
     MoneyStatus,
@@ -43,6 +45,7 @@ _HEADERS = {
 _HOST_LAST_CALL: dict[str, float] = {}
 _HOST_MIN_INTERVAL: dict[str, float] = {
     "api.gdeltproject.org": 5.5,
+    "crt.sh": 1.0,
 }
 _MEMORY_CACHE: dict[str, tuple[float, Any, str]] = {}
 _CACHE_DIR = Path(tempfile.gettempdir()) / "fin_investigator_osint_cache"
@@ -736,6 +739,7 @@ def fetch_sec_edgar_company(
     entities: list[Entity] = []
     facts_summary: list[dict[str, Any]] = []
     financial_statements: list[FinancialStatement] = []
+    cross_modal_claims: list[CrossModalClaim] = []
     src_id = f"OSINT_SEC_{_hash_payload(query)[:8]}"
     source_doc = SourceDocument(
         source_id=src_id,
@@ -760,7 +764,7 @@ def fetch_sec_edgar_company(
                 evidence_tier=EvidenceTier.DOCUMENTED,
             )
         )
-        # Fetch XBRL companyfacts for the top match
+        # Fetch XBRL companyfacts & recent submissions for the top match
         if len(facts_summary) == 0 and len(financial_statements) == 0:
             try:
                 cf_url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
@@ -776,14 +780,31 @@ def fetch_sec_edgar_company(
                     annual = [u for u in units if u.get("form") in ("10-K", "10-K/A", "20-F", "20-F/A")]
                     if annual:
                         latest = sorted(annual, key=lambda x: x.get("end", ""))[-1]
+                        val_num = latest.get("val")
                         facts_summary.append(
                             {
                                 "cik": cik,
                                 "company": m["title"],
                                 "tag": tag,
-                                "val_usd": latest.get("val"),
+                                "val_usd": val_num,
                                 "period_end": latest.get("end"),
                             }
+                        )
+                        try:
+                            f_val = float(val_num) if val_num is not None else None
+                        except (TypeError, ValueError):
+                            f_val = None
+                        cross_modal_claims.append(
+                            CrossModalClaim(
+                                entity_id=eid,
+                                modality="FILING_CLAIM",
+                                claim_metric=f"xbrl_{tag.lower()}",
+                                claim_value=f_val,
+                                period_start=_safe_date(latest.get("start")),
+                                period_end=_safe_date(latest.get("end")),
+                                text_excerpt=f"{latest.get('form', 'FILING')} {tag}={val_num} USD (end={latest.get('end')})",
+                                source_doc_id=src_id,
+                            )
                         )
                 financial_statements.extend(
                     _extract_xbrl_statements(merged_facts, eid, cik, src_id, max_years=6)
@@ -791,11 +812,49 @@ def fetch_sec_edgar_company(
             except requests.RequestException:
                 pass
 
+            try:
+                sub_url = f"https://data.sec.gov/submissions/CIK{cik}.json"
+                sub_data, _, _ = _request_json(
+                    "GET", sub_url, headers=sec_headers, timeout=timeout, min_interval=0.12
+                )
+                recent = sub_data.get("filings", {}).get("recent", {}) if isinstance(sub_data, dict) else {}
+                forms = recent.get("form") or []
+                dates = recent.get("filingDate") or []
+                descs = recent.get("primaryDocDescription") or []
+                items_list = recent.get("items") or []
+                emitted_filings = 0
+                for idx, form_val in enumerate(forms):
+                    form_str = str(form_val or "").strip()
+                    if form_str not in ("10-K", "10-K/A", "20-F", "20-F/A", "8-K", "8-K/A"):
+                        continue
+                    f_date = _safe_date(dates[idx] if idx < len(dates) else None)
+                    desc = str(descs[idx] if idx < len(descs) else "").strip()
+                    items_val = items_list[idx] if idx < len(items_list) else ""
+                    items_str = ",".join(str(x) for x in items_val) if isinstance(items_val, list) else str(items_val or "")
+                    cross_modal_claims.append(
+                        CrossModalClaim(
+                            entity_id=eid,
+                            modality="FILING_CLAIM",
+                            claim_metric="sec_filing_event",
+                            claim_value=1.0,
+                            period_start=f_date,
+                            period_end=f_date,
+                            text_excerpt=f"{form_str}: {desc or 'SEC filing'}" + (f" (items={items_str})" if items_str else ""),
+                            source_doc_id=src_id,
+                        )
+                    )
+                    emitted_filings += 1
+                    if emitted_filings >= 10:
+                        break
+            except (requests.RequestException, ValueError):
+                pass
+
     return {
         "source_doc": source_doc,
         "entities": entities,
         "xbrl_facts": facts_summary,
         "financial_statements": financial_statements,
+        "cross_modal_claims": cross_modal_claims,
         "raw_count": len(matches),
     }
 
@@ -1752,6 +1811,338 @@ def fetch_blockstream_or_crypto_address(
     }
 
 
+_COINGECKO_SYMBOL_MAP: dict[str, str] = {
+    "btc": "bitcoin",
+    "bitcoin": "bitcoin",
+    "eth": "ethereum",
+    "ethereum": "ethereum",
+    "usdt": "tether",
+    "tether": "tether",
+    "usdc": "usd-coin",
+    "sol": "solana",
+    "solana": "solana",
+    "xmr": "monero",
+    "monero": "monero",
+    "bnb": "binancecoin",
+    "xrp": "ripple",
+    "ada": "cardano",
+    "doge": "dogecoin",
+    "ltc": "litecoin",
+    "trx": "tron",
+}
+
+
+_VALID_DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,15}$")
+_CORP_SUFFIX_TLDS = {"inc", "ltd", "llc", "corp", "gmbh", "plc", "pvt", "co"}
+
+
+def _clean_san_domain(raw: str) -> str | None:
+    dom = raw.strip().lower().lstrip("*.").rstrip(".,;:")
+    if not dom or " " in dom or not _VALID_DOMAIN_RE.match(dom):
+        return None
+    tld = dom.rsplit(".", 1)[-1]
+    if tld in _CORP_SUFFIX_TLDS:
+        return None
+    return dom
+
+
+def fetch_crtsh_certificates(
+    domain_or_org: str,
+    limit: int = 30,
+    timeout: int = 15,
+) -> dict[str, Any]:
+    """Query crt.sh Certificate Transparency logs for issuer templates, SAN co-hosted domains, and issuance timestamps."""
+    q = domain_or_org.strip()
+    url = "https://crt.sh/"
+    params = {"q": q, "output": "json"}
+    data, final_url, payload_hash = _request_json(
+        "GET",
+        url,
+        params=params,
+        timeout=timeout,
+        min_interval=_HOST_MIN_INTERVAL.get("crt.sh", 1.0),
+        cache_ttl_seconds=600,
+    )
+    records = [r for r in data if isinstance(r, dict)] if isinstance(data, list) else []
+
+    src_id = f"OSINT_CRTSH_{_hash_payload(q)[:8]}"
+    source_doc = SourceDocument(
+        source_id=src_id,
+        title=f"crt.sh CT Logs: {q}",
+        source_type="osint_ct_logs",
+        sha256=payload_hash,
+        uri=final_url,
+        license_note="Certificate Transparency Public Logs (crt.sh)",
+    )
+
+    entities: dict[str, Entity] = {}
+    claims: list[CrossModalClaim] = []
+    all_sans: set[str] = set()
+    all_issuers: set[str] = set()
+    seen_cert_keys: set[tuple[str, str, str]] = set()
+
+    for rec in records:
+        if len(seen_cert_keys) >= limit:
+            break
+        issuer_name = str(rec.get("issuer_name") or "").strip()
+        common_name = str(rec.get("common_name") or "").strip().lower().lstrip("*.")
+        name_value = str(rec.get("name_value") or "").strip()
+        not_before_raw = str(rec.get("not_before") or "")
+        not_before = _safe_date(not_before_raw)
+        not_after = _safe_date(rec.get("not_after"))
+
+        cert_key = (common_name, issuer_name, not_before_raw[:10])
+        if cert_key in seen_cert_keys:
+            continue
+        seen_cert_keys.add(cert_key)
+
+        san_domains: list[str] = []
+        seen_local_sans: set[str] = set()
+        for raw_san in re.split(r"[\n,;]+", f"{common_name}\n{name_value}"):
+            dom = _clean_san_domain(raw_san)
+            if not dom:
+                continue
+            if dom not in seen_local_sans:
+                seen_local_sans.add(dom)
+                san_domains.append(dom)
+                all_sans.add(dom)
+
+        if issuer_name:
+            all_issuers.add(issuer_name)
+
+        # Emit Entity nodes for SAN co-hosted domains (and fallback target entity if none)
+        target_eids: list[str] = []
+        for dom in san_domains[:15]:
+            eid = f"CRTSH_DOM_{hashlib.md5(dom.encode('utf-8')).hexdigest()[:10]}"
+            target_eids.append(eid)
+            if eid not in entities:
+                entities[eid] = Entity(
+                    entity_id=eid,
+                    name=dom,
+                    entity_type=EntityType.ORGANIZATION,
+                    source_id=src_id,
+                    evidence_tier=EvidenceTier.DOCUMENTED,
+                    valid_from=not_before,
+                    valid_to=not_after,
+                )
+
+        if not target_eids:
+            fallback_eid = f"CRTSH_ORG_{hashlib.md5(q.lower().encode('utf-8')).hexdigest()[:10]}"
+            target_eids.append(fallback_eid)
+            if fallback_eid not in entities:
+                entities[fallback_eid] = Entity(
+                    entity_id=fallback_eid,
+                    name=q,
+                    entity_type=EntityType.ORGANIZATION,
+                    source_id=src_id,
+                    evidence_tier=EvidenceTier.DOCUMENTED,
+                    valid_from=not_before,
+                    valid_to=not_after,
+                )
+
+        if issuer_name:
+            excerpt = f"issuer={issuer_name} | cn={common_name or q} | sans={','.join(san_domains[:8])}"
+            for eid in target_eids[:5]:
+                claims.append(
+                    CrossModalClaim(
+                        entity_id=eid,
+                        modality="SSL_INFRA",
+                        claim_metric="cert_issuer_template",
+                        claim_value=float(len(san_domains) or 1),
+                        period_start=not_before,
+                        period_end=not_after,
+                        text_excerpt=excerpt[:350],
+                        source_doc_id=src_id,
+                    )
+                )
+
+    return {
+        "source_doc": source_doc,
+        "entities": list(entities.values()),
+        "cross_modal_claims": claims,
+        "san_domains": sorted(all_sans),
+        "issuer_templates": sorted(all_issuers),
+        "raw_count": len(records),
+    }
+
+
+def _fetch_yahoo_market_series(
+    symbol: str,
+    entity_id: str,
+    src_id: str,
+    days: int,
+    timeout: int,
+    interval: str = "1h",
+) -> tuple[list[MarketTickOrSeries], str, str]:
+    """Fetch hourly (1h, fallback 1d) close/volume series from Yahoo Finance public chart JSON."""
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+    eff_days = min(max(1, days), 60) if interval == "1h" else max(1, days)
+    params = {"range": f"{eff_days}d", "interval": interval}
+    data, final_url, payload_hash = _request_json(
+        "GET", url, params=params, timeout=timeout, min_interval=0.25, cache_ttl_seconds=300
+    )
+    result_list = data.get("chart", {}).get("result") or [] if isinstance(data, dict) else []
+    if not result_list and interval == "1h":
+        return _fetch_yahoo_market_series(symbol, entity_id, src_id, days, timeout, interval="1d")
+    if not result_list:
+        return [], final_url, payload_hash
+    res0 = result_list[0] or {}
+    timestamps = res0.get("timestamp") or []
+    quotes = (res0.get("indicators", {}).get("quote") or [{}])[0] or {}
+    closes = quotes.get("close") or []
+    volumes = quotes.get("volume") or []
+
+    series: list[MarketTickOrSeries] = []
+    for idx, ts in enumerate(timestamps):
+        if ts is None or idx >= len(closes) or closes[idx] is None:
+            continue
+        try:
+            dt = datetime.fromtimestamp(float(ts), tz=timezone.utc)
+            price = float(closes[idx])
+            vol = float(volumes[idx]) if idx < len(volumes) and volumes[idx] is not None else 0.0
+        except (TypeError, ValueError, OSError):
+            continue
+        series.append(
+            MarketTickOrSeries(
+                entity_id=entity_id,
+                ticker_or_symbol=symbol,
+                timestamp=dt,
+                price=price,
+                volume=vol,
+                source_doc_id=src_id,
+            )
+        )
+    return series, final_url, payload_hash
+
+
+def _fetch_coingecko_market_series(
+    coin_id: str,
+    ticker_label: str,
+    entity_id: str,
+    src_id: str,
+    days: int,
+    timeout: int,
+) -> tuple[list[MarketTickOrSeries], str, str]:
+    """Fetch price/volume series from CoinGecko public market_chart JSON."""
+    url = f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart"
+    params = {"vs_currency": "usd", "days": str(max(1, days))}
+    data, final_url, payload_hash = _request_json(
+        "GET", url, params=params, timeout=timeout, min_interval=0.5, cache_ttl_seconds=300
+    )
+    prices = data.get("prices") or [] if isinstance(data, dict) else []
+    volumes = data.get("total_volumes") or [] if isinstance(data, dict) else []
+    vol_map: dict[int, float] = {}
+    for item in volumes:
+        if isinstance(item, (list, tuple)) and len(item) >= 2 and item[0] is not None and item[1] is not None:
+            try:
+                vol_map[int(item[0])] = float(item[1])
+            except (TypeError, ValueError):
+                pass
+
+    series: list[MarketTickOrSeries] = []
+    for idx, item in enumerate(prices):
+        if not isinstance(item, (list, tuple)) or len(item) < 2 or item[0] is None or item[1] is None:
+            continue
+        try:
+            ts_ms = int(item[0])
+            dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
+            price = float(item[1])
+            vol = vol_map.get(ts_ms)
+            if vol is None and idx < len(volumes) and isinstance(volumes[idx], (list, tuple)) and len(volumes[idx]) >= 2:
+                vol = float(volumes[idx][1] or 0.0)
+            series.append(
+                MarketTickOrSeries(
+                    entity_id=entity_id,
+                    ticker_or_symbol=ticker_label,
+                    timestamp=dt,
+                    price=price,
+                    volume=float(vol or 0.0),
+                    source_doc_id=src_id,
+                )
+            )
+        except (TypeError, ValueError, OSError):
+            continue
+    return series, final_url, payload_hash
+
+
+def fetch_market_series(
+    ticker_or_symbol: str,
+    entity_id: str = "",
+    days: int = 30,
+    timeout: int = 15,
+) -> dict[str, Any]:
+    """Fetch public equity/crypto price-volume series via Yahoo Finance chart JSON or CoinGecko with graceful fallback."""
+    sym_raw = ticker_or_symbol.strip()
+    sym_lower = sym_raw.lower()
+    eid = entity_id.strip() or f"MKT_{re.sub(r'[^A-Za-z0-9_]+', '_', sym_raw.upper()).strip('_') or 'UNKNOWN'}"
+    src_id = f"OSINT_MKT_{_hash_payload({'s': sym_raw, 'd': days})[:8]}"
+
+    cg_id = _COINGECKO_SYMBOL_MAP.get(sym_lower)
+    series: list[MarketTickOrSeries] = []
+    final_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym_raw}"
+    payload_hash = _hash_payload({"symbol": sym_raw, "days": days})
+    provider = "none"
+    errors: list[str] = []
+
+    if cg_id:
+        # Try CoinGecko first for known crypto assets, then fall back to Yahoo Finance (<SYM>-USD)
+        try:
+            series, final_url, payload_hash = _fetch_coingecko_market_series(
+                cg_id, sym_raw, eid, src_id, days, timeout
+            )
+            if series:
+                provider = "coingecko"
+        except (requests.RequestException, ValueError) as exc:
+            errors.append(f"coingecko: {exc}")
+        if not series:
+            yf_sym = sym_raw if "-" in sym_raw else f"{sym_raw.upper()}-USD"
+            try:
+                series, final_url, payload_hash = _fetch_yahoo_market_series(
+                    yf_sym, eid, src_id, days, timeout
+                )
+                if series:
+                    provider = "yahoo_finance"
+            except (requests.RequestException, ValueError) as exc:
+                errors.append(f"yahoo: {exc}")
+    else:
+        # Try Yahoo Finance first for equities/tickers, then fall back to CoinGecko
+        try:
+            series, final_url, payload_hash = _fetch_yahoo_market_series(
+                sym_raw, eid, src_id, days, timeout
+            )
+            if series:
+                provider = "yahoo_finance"
+        except (requests.RequestException, ValueError) as exc:
+            errors.append(f"yahoo: {exc}")
+        if not series:
+            try:
+                series, final_url, payload_hash = _fetch_coingecko_market_series(
+                    sym_lower, sym_raw, eid, src_id, days, timeout
+                )
+                if series:
+                    provider = "coingecko"
+            except (requests.RequestException, ValueError) as exc:
+                errors.append(f"coingecko: {exc}")
+
+    source_doc = SourceDocument(
+        source_id=src_id,
+        title=f"Market Series: {sym_raw} ({days}d)",
+        source_type="osint_market_series",
+        sha256=payload_hash,
+        uri=final_url,
+        license_note="Public Market Data (Yahoo Finance / CoinGecko)",
+    )
+    out: dict[str, Any] = {
+        "source_doc": source_doc,
+        "market_series": series,
+        "raw_count": len(series),
+        "provider": provider,
+    }
+    if errors and not series:
+        out["errors"] = errors
+    return out
+
+
 def _looks_like_crypto_address(query: str) -> bool:
     q = query.strip()
     if len(q) < 26 or " " in q:
@@ -1783,6 +2174,8 @@ def run_osint_enrichment(
         "errors": {},
         "xbrl_facts": [],
         "financial_statements": 0,
+        "cross_modal_claims": 0,
+        "market_series": 0,
         "media_articles": [],
         "media_mentions": 0,
         "watchlist_hits": 0,
@@ -1827,6 +2220,9 @@ def run_osint_enrichment(
             if res.get("financial_statements"):
                 store.add_financial_statements(res["financial_statements"])
                 summary["financial_statements"] = len(res["financial_statements"])
+            if res.get("cross_modal_claims"):
+                store.add_cross_modal_claims(res["cross_modal_claims"])
+                summary["cross_modal_claims"] = summary.get("cross_modal_claims", 0) + len(res["cross_modal_claims"])
             summary["sources"]["sec"] = res["raw_count"]
             summary["xbrl_facts"] = res["xbrl_facts"]
         except Exception as exc:
@@ -1888,6 +2284,45 @@ def run_osint_enrichment(
             summary["sources"]["crypto"] = res["raw_count"]
         except Exception as exc:
             summary["errors"]["crypto"] = str(exc)
+
+    if "crtsh" in selected:
+        try:
+            crt_target = _clean_san_domain(query)
+            if not crt_target:
+                ents_df = store.get_df("entities")
+                if not ents_df.empty and "email" in ents_df.columns:
+                    for em in ents_df["email"].dropna().astype(str):
+                        if "@" in em:
+                            cand = _clean_san_domain(em.split("@", 1)[1])
+                            if cand:
+                                crt_target = cand
+                                break
+                if not crt_target and " " not in query.strip() and query.strip().isalnum():
+                    crt_target = f"{query.strip().lower()}.com"
+            if crt_target:
+                res = fetch_crtsh_certificates(crt_target)
+                store.add_source_documents([res["source_doc"]])
+                if res["entities"]:
+                    store.add_entities(res["entities"])
+                if res.get("cross_modal_claims"):
+                    store.add_cross_modal_claims(res["cross_modal_claims"])
+                    summary["cross_modal_claims"] = summary.get("cross_modal_claims", 0) + len(res["cross_modal_claims"])
+                summary["sources"]["crtsh"] = res["raw_count"]
+            else:
+                summary["sources"]["crtsh"] = 0
+        except Exception as exc:
+            summary["errors"]["crtsh"] = str(exc)
+
+    if "market" in selected:
+        try:
+            res = fetch_market_series(query)
+            store.add_source_documents([res["source_doc"]])
+            if res.get("market_series"):
+                store.add_market_series(res["market_series"])
+                summary["market_series"] = len(res["market_series"])
+            summary["sources"]["market"] = res["raw_count"]
+        except Exception as exc:
+            summary["errors"]["market"] = str(exc)
 
     # Ensure a target Entity exists if OSINT returned watchlist_hits or media_mentions
     if (summary["watchlist_hits"] > 0 or summary["media_mentions"] > 0) and store.get_df("entities").empty:

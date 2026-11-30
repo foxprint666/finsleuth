@@ -7,6 +7,7 @@ import random
 from datetime import date, datetime, timedelta, timezone
 
 from fin_investigator.models.schemas import (
+    CrossModalClaim,
     CryptoTransaction,
     Entity,
     EntityType,
@@ -14,6 +15,8 @@ from fin_investigator.models.schemas import (
     ExpenseClaim,
     FinancialStatement,
     LedgerEntry,
+    MarketTickOrSeries,
+    MediaMention,
     MoneyRecord,
     MoneyStatus,
     PayrollRecord,
@@ -1290,6 +1293,178 @@ def populate_synthetic_investigation(store: ForensicStore, seed: int = 42) -> di
             actor="USR_ROGUE_09",
         )
 
+    # CM-THF: Cross-modal claims (SSL_INFRA, DOC_METADATA, FILING_CLAIM vs SHIPPING_PROXY / WORKFORCE_PROXY)
+    cm_claims = [
+        # Shared SSL certificate template across 3 shell/ring entities -> SHARED_SSL_TEMPLATE
+        CrossModalClaim(
+            claim_id="CMC_SSL_1",
+            entity_id="ENT_SHELL_VENDOR",
+            modality="SSL_INFRA",
+            claim_metric="cert_issuer_template",
+            text_excerpt="CN=*.mirage-spv-net.io|Issuer=R3-ZeroSSL-Template",
+            period_start=date(2026, 1, 10),
+            period_end=date(2026, 3, 1),
+            source_doc_id="SRC_REG_01",
+        ),
+        CrossModalClaim(
+            claim_id="CMC_SSL_2",
+            entity_id="ENT_RING_1",
+            modality="SSL_INFRA",
+            claim_metric="cert_issuer_template",
+            text_excerpt="CN=*.mirage-spv-net.io|Issuer=R3-ZeroSSL-Template",
+            period_start=date(2026, 1, 12),
+            period_end=date(2026, 3, 1),
+            source_doc_id="SRC_REG_01",
+        ),
+        CrossModalClaim(
+            claim_id="CMC_SSL_3",
+            entity_id="ENT_RING_2",
+            modality="SSL_INFRA",
+            claim_metric="cert_issuer_template",
+            text_excerpt="CN=*.mirage-spv-net.io|Issuer=R3-ZeroSSL-Template",
+            period_start=date(2026, 1, 14),
+            period_end=date(2026, 3, 1),
+            source_doc_id="SRC_REG_01",
+        ),
+        # Co-authored document metadata fingerprint -> CO_AUTHORED_DOC
+        CrossModalClaim(
+            claim_id="CMC_DOC_1",
+            entity_id="ENT_CTRL_1",
+            modality="DOC_METADATA",
+            claim_metric="doc_author_template",
+            text_excerpt="author=a_vance_office|creator=LibreOffice_7.4_X9",
+            period_start=date(2026, 2, 1),
+            period_end=date(2026, 2, 15),
+            source_doc_id="SRC_PROC_01",
+        ),
+        CrossModalClaim(
+            claim_id="CMC_DOC_2",
+            entity_id="ENT_CTRL_2",
+            modality="DOC_METADATA",
+            claim_metric="doc_author_template",
+            text_excerpt="author=a_vance_office|creator=LibreOffice_7.4_X9",
+            period_start=date(2026, 2, 1),
+            period_end=date(2026, 2, 15),
+            source_doc_id="SRC_PROC_01",
+        ),
+        CrossModalClaim(
+            claim_id="CMC_DOC_3",
+            entity_id="ENT_SHELL_VENDOR",
+            modality="DOC_METADATA",
+            claim_metric="doc_author_template",
+            text_excerpt="author=a_vance_office|creator=LibreOffice_7.4_X9",
+            period_start=date(2026, 2, 1),
+            period_end=date(2026, 2, 15),
+            source_doc_id="SRC_PROC_01",
+        ),
+        # Cross-modal contradiction 1: Filing +85% revenue growth vs -10% shipping volume
+        CrossModalClaim(
+            claim_id="CMC_FILING_REV_CTRL1",
+            entity_id="ENT_CTRL_1",
+            modality="FILING_CLAIM",
+            claim_metric="revenue_growth_pct",
+            claim_value=85.0,
+            period_start=date(2025, 1, 1),
+            period_end=date(2025, 12, 31),
+            text_excerpt="Annual filing asserts +85% YoY revenue expansion.",
+            source_doc_id="SRC_REG_01",
+        ),
+        CrossModalClaim(
+            claim_id="CMC_SHIP_VOL_CTRL1",
+            entity_id="ENT_CTRL_1",
+            modality="SHIPPING_PROXY",
+            claim_metric="shipping_volume_growth_pct",
+            claim_value=-10.0,
+            period_start=date(2025, 1, 1),
+            period_end=date(2025, 12, 31),
+            text_excerpt="Customs container manifests show -10% YoY shipping volume.",
+            source_doc_id="SRC_TRADE_01",
+        ),
+        # Cross-modal contradiction 2: 1 employee vs $5M tender capacity
+        CrossModalClaim(
+            claim_id="CMC_WORKFORCE_SHELL",
+            entity_id="ENT_SHELL_VENDOR",
+            modality="WORKFORCE_PROXY",
+            claim_metric="employee_count",
+            claim_value=1.0,
+            period_start=date(2026, 1, 1),
+            period_end=date(2026, 3, 31),
+            text_excerpt="Registry filing lists 1 employee despite $5M infrastructure tender.",
+            source_doc_id="SRC_REG_01",
+        ),
+        CrossModalClaim(
+            claim_id="CMC_TENDER_SHELL",
+            entity_id="ENT_SHELL_VENDOR",
+            modality="FILING_CLAIM",
+            claim_metric="contract_value_usd",
+            claim_value=5_000_000.0,
+            period_start=date(2026, 1, 1),
+            period_end=date(2026, 3, 31),
+            text_excerpt="Awarded $5,000,000 supply tender requiring 50+ operational staff.",
+            source_doc_id="SRC_PROC_01",
+        ),
+    ]
+    store.add_cross_modal_claims(cm_claims)
+
+    # CM-THF: Synchronized MediaMention -> MarketTickOrSeries lead-lag bursts (1-4h lag across 8 episodes)
+    hawkes_origin = datetime(2026, 3, 1, 0, 0, tzinfo=timezone.utc)
+    episode_hours = [48, 120, 192, 264, 336, 408, 480, 552]
+    spike_hour_set = {h + 2: idx for idx, h in enumerate(episode_hours)}
+
+    media_mentions: list[MediaMention] = []
+    for idx, ep_h in enumerate(episode_hours):
+        m_ts = hawkes_origin + timedelta(hours=ep_h)
+        media_mentions.append(
+            MediaMention(
+                mention_id=f"MM_HAWKES_{idx}",
+                query="Apex Logistics Ltd",
+                title=f"Apex Logistics Ltd announces strategic expansion tranche #{idx + 1}",
+                url=f"https://example-news.invalid/apex-logistics-{idx + 1}",
+                domain="example-news.invalid",
+                seendate=m_ts.isoformat(),
+                language="en",
+                source_country="US",
+                content="Apex Logistics Ltd promotional press release ahead of market session.",
+                source_id="SRC_MEDIA_01",
+                recorded_at=m_ts,
+            )
+        )
+    store.add_media_mentions(media_mentions)
+
+    market_series: list[MarketTickOrSeries] = []
+    for step_idx in range(150):
+        cur_h = step_idx * 4
+        ts = hawkes_origin + timedelta(hours=cur_h)
+        # Check if an episode spike falls in [cur_h, cur_h + 4)
+        base_price = 100.0 + rng.uniform(-0.4, 0.4)
+        base_vol = 10_000.0 + rng.uniform(-800.0, 800.0)
+        market_series.append(
+            MarketTickOrSeries(
+                series_id=f"MTS_BASE_{step_idx}",
+                entity_id="ENT_CTRL_1",
+                ticker_or_symbol="APEXL",
+                timestamp=ts,
+                price=round(base_price, 2),
+                volume=round(base_vol, 1),
+                source_doc_id="SRC_BANK_01",
+            )
+        )
+    for ep_idx, ep_h in enumerate(episode_hours):
+        lag_h = 1 + (ep_idx % 3)  # 1 to 3 hours after media mention
+        s_ts = hawkes_origin + timedelta(hours=ep_h + lag_h)
+        market_series.append(
+            MarketTickOrSeries(
+                series_id=f"MTS_SPIKE_{ep_idx}",
+                entity_id="ENT_CTRL_1",
+                ticker_or_symbol="APEXL",
+                timestamp=s_ts,
+                price=round(115.0 + ep_idx * 0.5, 2),
+                volume=145_000.0,
+                source_doc_id="SRC_BANK_01",
+            )
+        )
+    store.add_market_series(market_series)
+
     return {
         "entities": len(entities),
         "relationships": len(rels),
@@ -1302,4 +1477,7 @@ def populate_synthetic_investigation(store: ForensicStore, seed: int = 42) -> di
         "crypto_transactions": len(crypto_txs),
         "tax_invoices": len(tax_invoices),
         "financial_statements": len(fin_statements),
+        "cross_modal_claims": len(cm_claims),
+        "media_mentions": len(media_mentions),
+        "market_series": len(market_series),
     }

@@ -9,12 +9,15 @@ import pandas as pd
 from fin_investigator.analytics.aml_crypto import detect_aml_and_crypto_anomalies
 from fin_investigator.analytics.audit_trail import detect_audit_trail_anomalies
 from fin_investigator.analytics.benford import analyze_ledger_forensics
+from fin_investigator.analytics.cross_modal_contradiction import detect_cross_modal_contradictions
 from fin_investigator.analytics.doc_forensics import detect_doc_forensics
 from fin_investigator.analytics.financial_statements import (
     compute_altman_z_score,
     compute_beneish_m_score,
     evaluate_statement_alert,
 )
+from fin_investigator.analytics.hawkes_excitation import detect_hawkes_excitation
+from fin_investigator.analytics.hypergraph import detect_temporal_hypergraph
 from fin_investigator.analytics.ngo_grants import detect_ngo_grant_anomalies
 from fin_investigator.analytics.null_models import benjamini_hochberg
 from fin_investigator.analytics.pattern_a_intermediary import detect_intermediaries
@@ -174,6 +177,27 @@ DEFAULT_HYPOTHESES = [
         description="3-way SoD overrides across ledger/expenses or off-hours/backdated/burst activity in audit_log.",
         null_hypothesis="Preparer, approver, and payee roles are segregated and audit logs follow normal chronological access.",
     ),
+    Hypothesis(
+        hypothesis_id="H_CMTHF_HYPERGRAPH",
+        pattern_code="T_HYPER",
+        title="Temporal hypergraph higher-order coordination motifs",
+        description="Entities co-occur in higher-order hyperedges (shared SSL templates, co-authored docs, synchronized incorporations, or shared agents).",
+        null_hypothesis="Shared infrastructure/metadata/incorporation clusters occur no more frequently than random attribute assignment.",
+    ),
+    Hypothesis(
+        hypothesis_id="H_CMTHF_CONTRADICTION",
+        pattern_code="T_CONTRA",
+        title="Cross-modal claim vs proxy contradiction",
+        description="Corporate filings or tender awards contradict independent shipping, workforce, or financial ratio proxies.",
+        null_hypothesis="Reported operational claims reconcile with independent physical and administrative proxies.",
+    ),
+    Hypothesis(
+        hypothesis_id="H_CMTHF_HAWKES",
+        pattern_code="T_HAWKES",
+        title="Bivariate Hawkes media-to-market cross-excitation",
+        description="Media/social event bursts exhibit significant directional Hawkes excitation preceding market/crypto volume or price spikes.",
+        null_hypothesis="Media and market spike streams are independent under circular time-shift permutations.",
+    ),
 ]
 
 
@@ -258,6 +282,8 @@ def run_full_analysis(
     tax_df = store.get_df("tax_invoices")
     fin_df = store.get_df("financial_statements")
     audit_df = store.get_df("audit_log")
+    claims_df = store.get_df("cross_modal_claims")
+    market_df = store.get_df("market_series")
 
     # Entity resolution (preserving existing reviewed edges if table already populated)
     existing_same = store.get_df("same_as_edges")
@@ -313,6 +339,77 @@ def run_full_analysis(
             n_frames.append(df_m)
     df_n = pd.concat(n_frames, ignore_index=True) if n_frames else pd.DataFrame()
 
+    # CM-THF: Hypergraph motifs, Cross-Modal Contradictions, and Bivariate Hawkes Excitation
+    alerts_hyper, hyperedges_out, df_hyper = detect_temporal_hypergraph(
+        entities_df,
+        rels_df,
+        claims_df,
+        trade_df=trade_df,
+        permutations=permutations,
+        seed=seed,
+    )
+    if hyperedges_out:
+        existing_he = store.get_df("hyperedges")
+        if existing_he.empty:
+            store.add_hyperedges(hyperedges_out)
+        else:
+            existing_he_keys = set(
+                zip(
+                    existing_he["motif_type"].astype(str),
+                    existing_he["shared_attribute_key"].astype(str),
+                )
+            )
+            new_he = [
+                he
+                for he in hyperedges_out
+                if (str(he.motif_type), str(he.shared_attribute_key)) not in existing_he_keys
+            ]
+            if new_he:
+                store.add_hyperedges(new_he)
+
+    alerts_contra, contradictions_out, df_contra = detect_cross_modal_contradictions(
+        entities_df,
+        claims_df,
+        trade_df=trade_df,
+        tenders_df=tenders_df,
+        fs_df=fin_df,
+    )
+    if contradictions_out:
+        existing_cf = store.get_df("contradiction_findings")
+        if existing_cf.empty:
+            store.add_contradiction_findings(contradictions_out)
+        else:
+            existing_cf_keys = set(
+                zip(
+                    existing_cf["entity_id"].astype(str),
+                    existing_cf["claim_a_id"].astype(str),
+                    existing_cf["claim_b_id"].astype(str),
+                    existing_cf["contradiction_type"].astype(str),
+                )
+            )
+            new_cf = [
+                cf
+                for cf in contradictions_out
+                if (
+                    str(cf.entity_id),
+                    str(cf.claim_a_id),
+                    str(cf.claim_b_id),
+                    str(cf.contradiction_type),
+                )
+                not in existing_cf_keys
+            ]
+            if new_cf:
+                store.add_contradiction_findings(new_cf)
+
+    alerts_hawkes, df_hawkes = detect_hawkes_excitation(
+        entities_df,
+        media_df if media_df is not None else pd.DataFrame(),
+        market_df,
+        crypto_df=crypto_df,
+        permutations=permutations,
+        seed=seed,
+    )
+
     all_alerts: list[Alert] = (
         alerts_a
         + alerts_b
@@ -331,6 +428,9 @@ def run_full_analysis(
         + alerts_q
         + alerts_r
         + alerts_s
+        + alerts_hyper
+        + alerts_contra
+        + alerts_hawkes
     )
 
     # Apply Benjamini-Hochberg FDR control across all alerts with p-values
@@ -366,4 +466,7 @@ def run_full_analysis(
         "ngo_grant_findings": df_q,
         "tax_carousel_findings": df_r,
         "audit_trail_findings": df_s,
+        "hypergraph_findings": df_hyper,
+        "contradiction_findings": df_contra,
+        "hawkes_findings": df_hawkes,
     }
